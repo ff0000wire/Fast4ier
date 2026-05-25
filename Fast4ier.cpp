@@ -14,11 +14,26 @@
 //   Include declaration file
 #include <Fast4ier.h>
 #include <cstdlib>
+#include <stdexcept>
 
 // Static member definitions
 complex *Fast4::_twiddle = nullptr;
 unsigned int Fast4::_max_n = 0;
 bool Fast4::_initialized = false;
+
+// Compile-time static twiddle table. When FAST4_STATIC_MAX_N is defined
+// (typically to MAX_FFT_BUFFER_LEN for the embedded build), Fast4::init()
+// uses this .bss array instead of malloc — keeps ~64 KB out of the
+// libc/FreeRTOS heap pool where it would otherwise cause heap pressure
+// and fragmentation that audio-pipeline allocations are sensitive to.
+//
+// For builds without FAST4_STATIC_MAX_N (e.g. native USBL with max_n=
+// 131072 = 1 MB twiddle table), or for any init(max_n) larger than the
+// static cap, we fall back to malloc.
+#ifdef FAST4_STATIC_MAX_N
+static_assert(FAST4_STATIC_MAX_N >= 2, "FAST4_STATIC_MAX_N must be >= 2");
+static complex _static_twiddle[FAST4_STATIC_MAX_N - 1];
+#endif
 
 //   Precompute twiddle factors.
 //
@@ -32,7 +47,12 @@ void Fast4::init(unsigned int max_n)
 {
 	if (_initialized) {
 		if (_max_n == max_n) return;
-		free(_twiddle);
+#ifdef FAST4_STATIC_MAX_N
+		if (_twiddle != _static_twiddle)
+#endif
+		{
+			free(_twiddle);
+		}
 		_twiddle = nullptr;
 	}
 
@@ -48,7 +68,21 @@ void Fast4::init(unsigned int max_n)
 	// Layout: for stage Step=1,2,4,...,max_n/2 store Step factors
 	// starting at offset (Step - 1).
 	const unsigned int twiddle_count = max_n - 1;
+#ifdef FAST4_STATIC_MAX_N
+	// When the static cap is in force, silently falling back to malloc
+	// for an oversized init would re-introduce the exact heap-pressure
+	// problem the static table is meant to prevent — and the symptom
+	// would be a downstream audio-pipeline glitch impossible to trace
+	// back to a wrong FAST4_STATIC_MAX_N. Fail loudly instead.
+	if (max_n > FAST4_STATIC_MAX_N) {
+		throw std::runtime_error(
+			"Fast4::init: max_n exceeds compile-time FAST4_STATIC_MAX_N — "
+			"raise the build flag to match");
+	}
+	_twiddle = _static_twiddle;
+#else
 	_twiddle = (complex *)malloc(twiddle_count * sizeof(complex));
+#endif
 
 	const FLT pi = 3.14159265358979323846;
 	unsigned int offset = 0;
