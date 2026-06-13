@@ -13,6 +13,7 @@
 #define _COMPLEX_H_
 
 #include "Arduino.h"
+#include <math.h>   // cos/sin for the unit() twiddle factory (#51)
 
 //allow choice of precision
 #ifndef FLT
@@ -52,6 +53,18 @@ public:
 	complex conjugate() const
 	{
 		return complex(m_re, -m_im);
+	}
+
+	//   Per-stage descale hook for the templated Fast4Core FFT (#51). Float has
+	//   the dynamic range to run unscaled (the IFFT applies a single 1/N at the
+	//   end), so this is the identity — the compiler removes it.
+	constexpr complex scaled() const { return *this; }
+
+	//   Twiddle factory: unit vector e^{i*angle} = (cos, sin). Used by
+	//   fast4_fill_twiddle to build the table generically.
+	static complex unit(double angle)
+	{
+		return complex((FLT)cos(angle), (FLT)sin(angle));
 	}
 
 	//   Norm   

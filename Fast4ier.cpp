@@ -13,6 +13,7 @@
 
 //   Include declaration file
 #include <Fast4ier.h>
+#include "Fast4Core.h"   // templated FFT skeleton shared with the Q31 build (#51)
 #include <cstdlib>
 #include <stdexcept>
 
@@ -84,18 +85,8 @@ void Fast4::init(unsigned int max_n)
 	_twiddle = (complex *)malloc(twiddle_count * sizeof(complex));
 #endif
 
-	const FLT pi = 3.14159265358979323846;
-	unsigned int offset = 0;
-	for (unsigned int Step = 1; Step < max_n; Step <<= 1)
-	{
-		const FLT delta = -pi / FLT(Step);  // forward direction
-		for (unsigned int k = 0; k < Step; ++k)
-		{
-			FLT angle = delta * k;
-			_twiddle[offset + k] = complex(cos(angle), sin(angle));
-		}
-		offset += Step;
-	}
+	// Fill the forward twiddle table via the shared templated core (#51).
+	fast4_fill_twiddle<complex>(_twiddle, max_n);
 
 	_initialized = true;
 }
@@ -200,20 +191,10 @@ void Fast4::Rearrange(const complex *const Input, complex *const Output, const u
 		Output[bitrev(i, bits)] = Input[i];
 }
 
-//   Inplace rearrange using bit-reversal
+//   Inplace rearrange using bit-reversal (shared templated core, #51)
 void Fast4::Rearrange(complex *const Data, const unsigned int N)
 {
-	const unsigned int bits = __builtin_ctz(N);
-	for (unsigned int i = 0; i < N; ++i)
-	{
-		unsigned int j = bitrev(i, bits);
-		if (j > i)
-		{
-			const complex Temp(Data[j]);
-			Data[j] = Data[i];
-			Data[i] = Temp;
-		}
-	}
+	fast4_rearrange<complex>(Data, N);
 }
 
 //   FFT implementation using precomputed twiddle factors
@@ -221,43 +202,10 @@ void Fast4::Perform(complex *const Data, const unsigned int N, const bool Invers
 {
 	if (_initialized && N <= _max_n)
 	{
-		// Use precomputed twiddle factors.
-		// Twiddle layout: stage with Step has Step entries starting at offset (Step-1).
-		// The twiddle values only depend on Step and Group index, not on N,
-		// so the same table works for all FFT sizes <= _max_n.
-		// For IFFT: conjugate the twiddle factor (negate imaginary part).
-
-		//   Iteration through dyads, quadruples, octads and so on...
-		for (unsigned int Step = 1; Step < N; Step <<= 1)
-		{
-			//   Jump to the next entry of the same transform factor
-			const unsigned int Jump = Step << 1;
-			const unsigned int tw_offset = Step - 1;
-
-			//   Iteration through groups of different transform factor
-			for (unsigned int Group = 0; Group < Step; ++Group)
-			{
-				complex Factor = _twiddle[tw_offset + Group];
-				if (Inverse)
-				{
-					// conjugate: negate imaginary part
-					Factor = Factor.conjugate();
-				}
-
-				//   Iteration within group
-				for (unsigned int Pair = Group; Pair < N; Pair += Jump)
-				{
-					//   Match position
-					const unsigned int Match = Pair + Step;
-					//   Second term of two-point transform
-					const complex Product(Factor * Data[Match]);
-					//   Transform for fi + pi
-					Data[Match] = Data[Pair] - Product;
-					//   Transform for fi
-					Data[Pair] += Product;
-				}
-			}
-		}
+		// Use the precomputed twiddle table via the shared templated core (#51).
+		// For float, Cplx::scaled() is the identity (the IFFT applies a single
+		// 1/N at the end via Scale()), so this is the original behaviour.
+		fast4_perform<complex>(Data, N, _twiddle, Inverse);
 	}
 	else
 	{
