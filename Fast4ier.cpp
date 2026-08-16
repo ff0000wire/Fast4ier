@@ -35,6 +35,15 @@ static_assert(FAST4_STATIC_MAX_N >= 2, "FAST4_STATIC_MAX_N must be >= 2");
 static complex _static_twiddle[FAST4_STATIC_MAX_N - 1];
 #endif
 
+// #113: optional flash-resident (.rodata) twiddle table. Same values, same
+// layout, zero RAM. Gated on WANT_FLASH_TWIDDLE so builds that do not want to
+// spend the 64 KB of flash (or do not have the generated header) are unchanged.
+#ifdef WANT_FLASH_TWIDDLE
+#include "twiddle_flash_generated.h"
+static const complex *const _flash_twiddle = FAST4_FLASH_TWIDDLE;
+static bool _using_flash_twiddle = false;
+#endif
+
 //   Precompute twiddle factors.
 //
 //   Memory usage for max_n=8192:
@@ -47,12 +56,18 @@ void Fast4::init(unsigned int max_n)
 {
 	if (_initialized) {
 		if (_max_n == max_n) return;
+		// Only free() a pointer that actually came from malloc. _static_twiddle
+		// is .bss and the #113 flash table is .rodata — free()ing either would
+		// corrupt the heap (or fault on a flash address).
+		bool owned = true;
 #ifdef FAST4_STATIC_MAX_N
-		if (_twiddle != _static_twiddle)
+		if (_twiddle == _static_twiddle) owned = false;
 #endif
-		{
-			free(_twiddle);
-		}
+#ifdef WANT_FLASH_TWIDDLE
+		if (_twiddle == _flash_twiddle) owned = false;
+		_using_flash_twiddle = false;   // re-init always lands on the RAM table
+#endif
+		if (owned) free(_twiddle);
 		_twiddle = nullptr;
 	}
 
@@ -98,6 +113,75 @@ void Fast4::init(unsigned int max_n)
 	}
 
 	_initialized = true;
+}
+
+
+//   #113: flash-resident twiddle table -------------------------------------
+//
+//   The table is read-only during a transform (Perform() only ever loads from
+//   _twiddle), so pointing the same pointer at .rodata is safe; the const_cast
+//   is about the declared type, not about mutating flash.
+
+bool Fast4::flash_twiddle_available()
+{
+#ifdef WANT_FLASH_TWIDDLE
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool Fast4::flash_twiddle_active()
+{
+#ifdef WANT_FLASH_TWIDDLE
+	return _using_flash_twiddle;
+#else
+	return false;
+#endif
+}
+
+bool Fast4::use_flash_twiddle(bool on)
+{
+#ifdef WANT_FLASH_TWIDDLE
+	if (!_initialized) return false;
+	// A table generated for a different max_n has a different layout, not just
+	// a different length -- using it would read the wrong offsets and quietly
+	// corrupt every correlation instead of failing.
+	if (_max_n != FAST4_FLASH_TWIDDLE_MAX_N) return false;
+	if (on) {
+		_twiddle = const_cast<complex *>(_flash_twiddle);
+	} else {
+#ifdef FAST4_STATIC_MAX_N
+		_twiddle = _static_twiddle;
+#else
+		return false;   // nothing to go back to
+#endif
+	}
+	_using_flash_twiddle = on;
+	return true;
+#else
+	(void)on;
+	return false;
+#endif
+}
+
+float Fast4::flash_twiddle_max_error()
+{
+#if defined(WANT_FLASH_TWIDDLE) && defined(FAST4_STATIC_MAX_N)
+	if (!_initialized || _max_n != FAST4_FLASH_TWIDDLE_MAX_N) return -1.0f;
+	float worst = 0.0f;
+	for (unsigned int i = 0; i < _max_n - 1; ++i) {
+		const float dr = (float)(_flash_twiddle[i].re() - _static_twiddle[i].re());
+		const float di = (float)(_flash_twiddle[i].im() - _static_twiddle[i].im());
+		const float ar = dr < 0 ? -dr : dr;
+		const float ai = di < 0 ? -di : di;
+		if (ar > worst) worst = ar;
+		if (ai > worst) worst = ai;
+	}
+	return worst;
+#else
+	return -1.0f;
+#endif
 }
 
 

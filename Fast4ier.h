@@ -62,6 +62,26 @@ public:
 	//     Scale - if to scale result
 	static bool IFFT_rbit(complex *const Data, const unsigned int N, const bool Scale = true);
 
+	//   #113: point the twiddle lookups at the flash-resident (.rodata) table
+	//   instead of the 64 KB .bss one, or back again. .bss is FreeRTOS heap on
+	//   this port, so the flash table would free 64 KB of heap outright — the
+	//   open question is what it costs in TIME once XIP contention with the
+	//   correlator's ~1 MB of precompiled PRBS tables is accounted for.
+	//   AT+XCORRBENCH measures exactly that; this is the switch it flips.
+	//
+	//   Returns false if no flash table is compiled in, or if it was built for
+	//   a different max_n than the current init() (a silent size mismatch would
+	//   read past the table and corrupt correlation output rather than crash).
+	//   Safe to call between transforms; NOT safe to call during one.
+	static bool use_flash_twiddle(bool on);
+	static bool flash_twiddle_available();
+	static bool flash_twiddle_active();
+
+	//   Max abs difference between the flash table and the runtime-computed
+	//   one, over all max_n-1 entries. 0 means bit-identical. A benchmark that
+	//   did not check this could time a table that is quietly wrong.
+	static float flash_twiddle_max_error();
+
 private:
 	//   Rearrange function and its inplace version
 	static void Rearrange(const complex *const Input, complex *const Output, const unsigned int N);
