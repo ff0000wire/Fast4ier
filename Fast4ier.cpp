@@ -23,21 +23,21 @@ bool Fast4::_initialized = false;
 
 // Compile-time static twiddle table. When FAST4_STATIC_MAX_N is defined
 // (typically to MAX_FFT_BUFFER_LEN for the embedded build), Fast4::init()
-// uses this .bss array instead of malloc — keeps ~64 KB out of the
+// uses this .bss array instead of malloc — keeps ~32 KB out of the
 // libc/FreeRTOS heap pool where it would otherwise cause heap pressure
 // and fragmentation that audio-pipeline allocations are sensitive to.
 //
 // For builds without FAST4_STATIC_MAX_N (e.g. native USBL with max_n=
-// 131072 = 1 MB twiddle table), or for any init(max_n) larger than the
+// 131072 = 512 KB twiddle table), or for any init(max_n) larger than the
 // static cap, we fall back to malloc.
 #ifdef FAST4_STATIC_MAX_N
 static_assert(FAST4_STATIC_MAX_N >= 2, "FAST4_STATIC_MAX_N must be >= 2");
-static complex _static_twiddle[FAST4_STATIC_MAX_N - 1];
+static complex _static_twiddle[FAST4_STATIC_MAX_N / 2];
 #endif
 
 // #113: optional flash-resident (.rodata) twiddle table. Same values, same
 // layout, zero RAM. Gated on WANT_FLASH_TWIDDLE so builds that do not want to
-// spend the 64 KB of flash (or do not have the generated header) are unchanged.
+// spend the 32 KB of flash (or do not have the generated header) are unchanged.
 #ifdef WANT_FLASH_TWIDDLE
 #include "twiddle_flash_generated.h"
 static const complex *const _flash_twiddle = FAST4_FLASH_TWIDDLE;
@@ -46,8 +46,13 @@ static bool _using_flash_twiddle = false;
 
 //   Precompute twiddle factors.
 //
+//   ONE table, the angles of the last stage: exp(-i*pi*k/(max_n/2)), k < max_n/2.
+//   The stage with half-length Step needs exp(-i*pi*g/Step), which is entry
+//   g * (max_n/2)/Step of the same table, bit for bit. Until #301 every stage had
+//   its own copy: 8191 entries, half of them duplicates.
+//
 //   Memory usage for max_n=8192:
-//     twiddle: (8192-1) * 8 bytes = ~64KB
+//     twiddle: (8192/2) * 8 bytes = 32KB
 //
 //   Only forward twiddles are stored. For IFFT, the conjugate
 //   (negate imaginary part) is applied at use time — a single
@@ -79,10 +84,7 @@ void Fast4::init(unsigned int max_n)
 		return;
 	}
 
-	// Allocate twiddle table: total entries = max_n - 1
-	// Layout: for stage Step=1,2,4,...,max_n/2 store Step factors
-	// starting at offset (Step - 1).
-	const unsigned int twiddle_count = max_n - 1;
+	const unsigned int twiddle_count = max_n / 2;
 #ifdef FAST4_STATIC_MAX_N
 	// When the static cap is in force, silently falling back to malloc
 	// for an oversized init would re-introduce the exact heap-pressure
@@ -100,21 +102,23 @@ void Fast4::init(unsigned int max_n)
 #endif
 
 	const FLT pi = 3.14159265358979323846;
-	unsigned int offset = 0;
-	for (unsigned int Step = 1; Step < max_n; Step <<= 1)
+	const FLT delta = -pi / FLT(twiddle_count);  // forward direction
+	for (unsigned int k = 0; k < twiddle_count; ++k)
 	{
-		const FLT delta = -pi / FLT(Step);  // forward direction
-		for (unsigned int k = 0; k < Step; ++k)
-		{
-			FLT angle = delta * k;
-			_twiddle[offset + k] = complex(cos(angle), sin(angle));
-		}
-		offset += Step;
+		FLT angle = delta * k;
+		_twiddle[k] = complex(cos(angle), sin(angle));
 	}
 
 	_initialized = true;
 }
 
+
+const complex *Fast4::twiddle_table(unsigned int N, unsigned int &stride)
+{
+	if (!_initialized || N == 0 || N > _max_n) return nullptr;
+	stride = _max_n / N;
+	return _twiddle;
+}
 
 //   #113: flash-resident twiddle table -------------------------------------
 //
@@ -144,8 +148,8 @@ bool Fast4::use_flash_twiddle(bool on)
 {
 #ifdef WANT_FLASH_TWIDDLE
 	if (!_initialized) return false;
-	// A table generated for a different max_n has a different layout, not just
-	// a different length -- using it would read the wrong offsets and quietly
+	// A table generated for a different max_n has a different angle step, not just
+	// a different length -- using it would read the wrong angles and quietly
 	// corrupt every correlation instead of failing.
 	if (_max_n != FAST4_FLASH_TWIDDLE_MAX_N) return false;
 	if (on) {
@@ -170,7 +174,7 @@ float Fast4::flash_twiddle_max_error()
 #if defined(WANT_FLASH_TWIDDLE) && defined(FAST4_STATIC_MAX_N)
 	if (!_initialized || _max_n != FAST4_FLASH_TWIDDLE_MAX_N) return -1.0f;
 	float worst = 0.0f;
-	for (unsigned int i = 0; i < _max_n - 1; ++i) {
+	for (unsigned int i = 0; i < _max_n / 2; ++i) {
 		const float dr = (float)(_flash_twiddle[i].re() - _static_twiddle[i].re());
 		const float di = (float)(_flash_twiddle[i].im() - _static_twiddle[i].im());
 		const float ar = dr < 0 ? -dr : dr;
@@ -306,7 +310,7 @@ void Fast4::Perform(complex *const Data, const unsigned int N, const bool Invers
 	if (_initialized && N <= _max_n)
 	{
 		// Use precomputed twiddle factors.
-		// Twiddle layout: stage with Step has Step entries starting at offset (Step-1).
+		// One table for all stages, read with the stride (_max_n/2)/Step (see init()).
 		// The twiddle values only depend on Step and Group index, not on N,
 		// so the same table works for all FFT sizes <= _max_n.
 		// For IFFT: conjugate the twiddle factor (negate imaginary part).
@@ -316,12 +320,12 @@ void Fast4::Perform(complex *const Data, const unsigned int N, const bool Invers
 		{
 			//   Jump to the next entry of the same transform factor
 			const unsigned int Jump = Step << 1;
-			const unsigned int tw_offset = Step - 1;
+			const unsigned int tw_stride = (_max_n / 2) / Step;
 
 			//   Iteration through groups of different transform factor
 			for (unsigned int Group = 0; Group < Step; ++Group)
 			{
-				complex Factor = _twiddle[tw_offset + Group];
+				complex Factor = _twiddle[Group * tw_stride];
 				if (Inverse)
 				{
 					// conjugate: negate imaginary part
