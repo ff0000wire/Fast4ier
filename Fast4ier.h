@@ -62,6 +62,31 @@ public:
 	//     Scale - if to scale result
 	static bool IFFT_rbit(complex *const Data, const unsigned int N, const bool Scale = true);
 
+	//   The shared forward twiddle table for length N, a power of two (#301):
+	//   table[k * stride] = exp(-2*pi*i*k/N) for k < N/2. nullptr if init() has not
+	//   run or was smaller than N. Valid until the next init().
+	static const complex *twiddle_table(unsigned int N, unsigned int &stride);
+
+	//   #113: point the twiddle lookups at the flash-resident (.rodata) table
+	//   instead of the 32 KB .bss one, or back again. .bss is FreeRTOS heap on
+	//   this port, so the flash table would free 32 KB of heap outright — the
+	//   open question is what it costs in TIME once XIP contention with the
+	//   correlator's ~1 MB of precompiled PRBS tables is accounted for.
+	//   AT+XCORRBENCH measures exactly that; this is the switch it flips.
+	//
+	//   Returns false if no flash table is compiled in, or if it was built for
+	//   a different max_n than the current init() (a silent size mismatch would
+	//   read past the table and corrupt correlation output rather than crash).
+	//   Safe to call between transforms; NOT safe to call during one.
+	static bool use_flash_twiddle(bool on);
+	static bool flash_twiddle_available();
+	static bool flash_twiddle_active();
+
+	//   Max abs difference between the flash table and the runtime-computed
+	//   one, over all max_n/2 entries. 0 means bit-identical. A benchmark that
+	//   did not check this could time a table that is quietly wrong.
+	static float flash_twiddle_max_error();
+
 private:
 	//   Rearrange function and its inplace version
 	static void Rearrange(const complex *const Input, complex *const Output, const unsigned int N);
@@ -75,7 +100,7 @@ private:
 
 	// Precomputed twiddle factors
 	// Only forward twiddles stored; inverse = conjugate (negate im) at use time
-	static complex *_twiddle;       // Forward twiddle factors, max_n-1 entries
+	static complex *_twiddle;       // Forward twiddle factors, max_n/2 entries (#301)
 	static unsigned int _max_n;     // Maximum FFT size tables are computed for
 	static bool _initialized;
 };

@@ -24,22 +24,36 @@ bool Fast4::_initialized = false;
 
 // Compile-time static twiddle table. When FAST4_STATIC_MAX_N is defined
 // (typically to MAX_FFT_BUFFER_LEN for the embedded build), Fast4::init()
-// uses this .bss array instead of malloc — keeps ~64 KB out of the
+// uses this .bss array instead of malloc — keeps ~32 KB out of the
 // libc/FreeRTOS heap pool where it would otherwise cause heap pressure
 // and fragmentation that audio-pipeline allocations are sensitive to.
 //
 // For builds without FAST4_STATIC_MAX_N (e.g. native USBL with max_n=
-// 131072 = 1 MB twiddle table), or for any init(max_n) larger than the
+// 131072 = 512 KB twiddle table), or for any init(max_n) larger than the
 // static cap, we fall back to malloc.
 #ifdef FAST4_STATIC_MAX_N
 static_assert(FAST4_STATIC_MAX_N >= 2, "FAST4_STATIC_MAX_N must be >= 2");
-static complex _static_twiddle[FAST4_STATIC_MAX_N - 1];
+static complex _static_twiddle[FAST4_STATIC_MAX_N / 2];
+#endif
+
+// #113: optional flash-resident (.rodata) twiddle table. Same values, same
+// layout, zero RAM. Gated on WANT_FLASH_TWIDDLE so builds that do not want to
+// spend the 32 KB of flash (or do not have the generated header) are unchanged.
+#ifdef WANT_FLASH_TWIDDLE
+#include "twiddle_flash_generated.h"
+static const complex *const _flash_twiddle = FAST4_FLASH_TWIDDLE;
+static bool _using_flash_twiddle = false;
 #endif
 
 //   Precompute twiddle factors.
 //
+//   ONE table, the angles of the last stage: exp(-i*pi*k/(max_n/2)), k < max_n/2.
+//   The stage with half-length Step needs exp(-i*pi*g/Step), which is entry
+//   g * (max_n/2)/Step of the same table, bit for bit. Until #301 every stage had
+//   its own copy: 8191 entries, half of them duplicates.
+//
 //   Memory usage for max_n=8192:
-//     twiddle: (8192-1) * 8 bytes = ~64KB
+//     twiddle: (8192/2) * 8 bytes = 32KB
 //
 //   Only forward twiddles are stored. For IFFT, the conjugate
 //   (negate imaginary part) is applied at use time — a single
@@ -48,12 +62,18 @@ void Fast4::init(unsigned int max_n)
 {
 	if (_initialized) {
 		if (_max_n == max_n) return;
+		// Only free() a pointer that actually came from malloc. _static_twiddle
+		// is .bss and the #113 flash table is .rodata — free()ing either would
+		// corrupt the heap (or fault on a flash address).
+		bool owned = true;
 #ifdef FAST4_STATIC_MAX_N
-		if (_twiddle != _static_twiddle)
+		if (_twiddle == _static_twiddle) owned = false;
 #endif
-		{
-			free(_twiddle);
-		}
+#ifdef WANT_FLASH_TWIDDLE
+		if (_twiddle == _flash_twiddle) owned = false;
+		_using_flash_twiddle = false;   // re-init always lands on the RAM table
+#endif
+		if (owned) free(_twiddle);
 		_twiddle = nullptr;
 	}
 
@@ -65,10 +85,7 @@ void Fast4::init(unsigned int max_n)
 		return;
 	}
 
-	// Allocate twiddle table: total entries = max_n - 1
-	// Layout: for stage Step=1,2,4,...,max_n/2 store Step factors
-	// starting at offset (Step - 1).
-	const unsigned int twiddle_count = max_n - 1;
+	const unsigned int twiddle_count = max_n / 2;
 #ifdef FAST4_STATIC_MAX_N
 	// When the static cap is in force, silently falling back to malloc
 	// for an oversized init would re-introduce the exact heap-pressure
@@ -85,10 +102,95 @@ void Fast4::init(unsigned int max_n)
 	_twiddle = (complex *)malloc(twiddle_count * sizeof(complex));
 #endif
 
-	// Fill the forward twiddle table via the shared templated core (#51).
-	fast4_fill_twiddle<complex>(_twiddle, max_n);
+	// One table of max_n/2 entries for all stages (#301), the layout of
+	// fast4_fill_twiddle (#51). Filled here in FLT, not with the core's double
+	// fill: this keeps the float FFT bit-identical to the version tested on the
+	// AcquaTag boards (8388062). The double fill moves results by up to 3.2e-7.
+	const FLT pi = 3.14159265358979323846;
+	const FLT delta = -pi / FLT(twiddle_count);  // forward direction
+	for (unsigned int k = 0; k < twiddle_count; ++k)
+	{
+		FLT angle = delta * k;
+		_twiddle[k] = complex(cos(angle), sin(angle));
+	}
 
 	_initialized = true;
+}
+
+
+const complex *Fast4::twiddle_table(unsigned int N, unsigned int &stride)
+{
+	if (!_initialized || N == 0 || N > _max_n) return nullptr;
+	stride = _max_n / N;
+	return _twiddle;
+}
+
+//   #113: flash-resident twiddle table -------------------------------------
+//
+//   The table is read-only during a transform (Perform() only ever loads from
+//   _twiddle), so pointing the same pointer at .rodata is safe; the const_cast
+//   is about the declared type, not about mutating flash.
+
+bool Fast4::flash_twiddle_available()
+{
+#ifdef WANT_FLASH_TWIDDLE
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool Fast4::flash_twiddle_active()
+{
+#ifdef WANT_FLASH_TWIDDLE
+	return _using_flash_twiddle;
+#else
+	return false;
+#endif
+}
+
+bool Fast4::use_flash_twiddle(bool on)
+{
+#ifdef WANT_FLASH_TWIDDLE
+	if (!_initialized) return false;
+	// A table generated for a different max_n has a different angle step, not just
+	// a different length -- using it would read the wrong angles and quietly
+	// corrupt every correlation instead of failing.
+	if (_max_n != FAST4_FLASH_TWIDDLE_MAX_N) return false;
+	if (on) {
+		_twiddle = const_cast<complex *>(_flash_twiddle);
+	} else {
+#ifdef FAST4_STATIC_MAX_N
+		_twiddle = _static_twiddle;
+#else
+		return false;   // nothing to go back to
+#endif
+	}
+	_using_flash_twiddle = on;
+	return true;
+#else
+	(void)on;
+	return false;
+#endif
+}
+
+float Fast4::flash_twiddle_max_error()
+{
+#if defined(WANT_FLASH_TWIDDLE) && defined(FAST4_STATIC_MAX_N)
+	if (!_initialized || _max_n != FAST4_FLASH_TWIDDLE_MAX_N) return -1.0f;
+	float worst = 0.0f;
+	for (unsigned int i = 0; i < _max_n / 2; ++i) {
+		const float dr = (float)(_flash_twiddle[i].re() - _static_twiddle[i].re());
+		const float di = (float)(_flash_twiddle[i].im() - _static_twiddle[i].im());
+		const float ar = dr < 0 ? -dr : dr;
+		const float ai = di < 0 ? -di : di;
+		if (ar > worst) worst = ar;
+		if (ai > worst) worst = ai;
+	}
+	return worst;
+#else
+	return -1.0f;
+#endif
 }
 
 
@@ -205,7 +307,7 @@ void Fast4::Perform(complex *const Data, const unsigned int N, const bool Invers
 		// Use the precomputed twiddle table via the shared templated core (#51).
 		// For float, Cplx::scaled() is the identity (the IFFT applies a single
 		// 1/N at the end via Scale()), so this is the original behaviour.
-		fast4_perform<complex>(Data, N, _twiddle, Inverse);
+		fast4_perform<complex>(Data, N, _twiddle, _max_n, Inverse);
 	}
 	else
 	{

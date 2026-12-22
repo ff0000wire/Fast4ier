@@ -33,20 +33,19 @@ static inline unsigned int fast4_bitrev(unsigned int i, unsigned int bits)
 #endif
 }
 
-//   Precompute forward twiddle factors into `tw` (>= max_n-1 entries). Layout:
-//   stage Step=1,2,...,max_n/2 stores Step factors at offset (Step-1). The
-//   inverse conjugates at use time, so only forward factors are stored.
+//   Precompute forward twiddle factors into `tw` (>= max_n/2 entries, AcquaTag
+//   #301). Only the last stage is stored: tw[k] = exp(-i*pi*k/(max_n/2)). Every
+//   earlier stage Step needs exp(-i*pi*g/Step) = tw[g * (max_n/2)/Step], so one
+//   table serves all stages (half the memory of the old per-stage layout of
+//   max_n-1 entries). The inverse conjugates at use time.
 template <class Cplx>
 inline void fast4_fill_twiddle(Cplx* tw, unsigned int max_n)
 {
     const double pi = 3.14159265358979323846;
-    unsigned int offset = 0;
-    for (unsigned int Step = 1; Step < max_n; Step <<= 1) {
-        const double delta = -pi / (double)Step;   // forward direction
-        for (unsigned int k = 0; k < Step; ++k)
-            tw[offset + k] = Cplx::unit(delta * (double)k);
-        offset += Step;
-    }
+    const unsigned int count = max_n / 2;
+    const double delta = -pi / (double)count;      // forward direction
+    for (unsigned int k = 0; k < count; ++k)
+        tw[k] = Cplx::unit(delta * (double)k);
 }
 
 //   In-place rearrange using bit-reversal.
@@ -64,20 +63,21 @@ inline void fast4_rearrange(Cplx* const Data, const unsigned int N)
     }
 }
 
-//   Radix-2 DIT butterflies using the precomputed twiddle table `tw`
-//   (>= N-1 entries; same table works for all sizes <= the table's max_n).
+//   Radix-2 DIT butterflies using the precomputed twiddle table `tw`, filled by
+//   fast4_fill_twiddle for `tw_max_n` (any N <= tw_max_n works with it).
 //   Identical to Fast4ier::Perform's precomputed branch, with `.scaled()`
 //   on the butterfly outputs (the per-stage descale: no-op for float, >>1 for
 //   fixed point to keep the block magnitude bounded).
 template <class Cplx>
 inline void fast4_perform(Cplx* const Data, const unsigned int N,
-                          const Cplx* const tw, const bool Inverse)
+                          const Cplx* const tw, const unsigned int tw_max_n,
+                          const bool Inverse)
 {
     for (unsigned int Step = 1; Step < N; Step <<= 1) {
         const unsigned int Jump = Step << 1;
-        const unsigned int tw_offset = Step - 1;
+        const unsigned int tw_stride = (tw_max_n / 2) / Step;
         for (unsigned int Group = 0; Group < Step; ++Group) {
-            Cplx Factor = tw[tw_offset + Group];
+            Cplx Factor = tw[Group * tw_stride];
             if (Inverse)
                 Factor = Factor.conjugate();
             for (unsigned int Pair = Group; Pair < N; Pair += Jump) {

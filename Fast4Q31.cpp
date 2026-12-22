@@ -2,13 +2,13 @@
 #include "Fast4Core.h"   // shared templated FFT skeleton
 
 // Largest FFT the RAM twiddle covers. The Q31 path is modem-only (PRBS11 8192).
-// (8192-1) complex_q31 = ~64 KB .bss — identical to the float Fast4 twiddle.
+// 8192/2 complex_q31 = 32 KB .bss — one table for all stages (#301), as the float Fast4.
 #ifndef FAST4Q31_MAX_N
 #define FAST4Q31_MAX_N 8192
 #endif
 
 // RAM-resident twiddle (.bss), the fixed-point analogue of Fast4's _static_twiddle.
-static complex_q31 _tw[FAST4Q31_MAX_N - 1];
+static complex_q31 _tw[FAST4Q31_MAX_N / 2];
 
 unsigned int Fast4Q31::_max_n = 0;
 bool         Fast4Q31::_initialized = false;
@@ -32,6 +32,6 @@ bool Fast4Q31::fft(complex_q31* data, unsigned int N, bool inverse)
     if (!_initialized || N > _max_n)
         return false;
     fast4_rearrange<complex_q31>(data, N);
-    fast4_perform<complex_q31>(data, N, _tw, inverse);
+    fast4_perform<complex_q31>(data, N, _tw, _max_n, inverse);
     return true;
 }
