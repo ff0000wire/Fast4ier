@@ -102,17 +102,10 @@ void Fast4::init(unsigned int max_n)
 	_twiddle = (complex *)malloc(twiddle_count * sizeof(complex));
 #endif
 
-	// One table of max_n/2 entries for all stages (#301), the layout of
-	// fast4_fill_twiddle (#51). Filled here in FLT, not with the core's double
-	// fill: this keeps the float FFT bit-identical to the version tested on the
-	// AcquaTag boards (8388062). The double fill moves results by up to 3.2e-7.
-	const FLT pi = 3.14159265358979323846;
-	const FLT delta = -pi / FLT(twiddle_count);  // forward direction
-	for (unsigned int k = 0; k < twiddle_count; ++k)
-	{
-		FLT angle = delta * k;
-		_twiddle[k] = complex(cos(angle), sin(angle));
-	}
+	// One table of max_n/2 entries for all stages (#301), filled by the shared
+	// core (#51) in double and rounded once (AcquaTag #321): the float FFT error
+	// against an exact DFT is 1.3e-7 at N = 8192 instead of 3.0e-7 with a float fill.
+	fast4_fill_twiddle<complex>(_twiddle, max_n);
 
 	_initialized = true;
 }
