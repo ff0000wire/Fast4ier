@@ -286,10 +286,20 @@ void Fast4::Rearrange(const complex *const Input, complex *const Output, const u
 		Output[bitrev(i, bits)] = Input[i];
 }
 
-//   Inplace rearrange using bit-reversal (shared templated core, #51)
+//   Inplace rearrange using bit-reversal (own loop, see Perform)
 void Fast4::Rearrange(complex *const Data, const unsigned int N)
 {
-	fast4_rearrange<complex>(Data, N);
+	const unsigned int bits = __builtin_ctz(N);
+	for (unsigned int i = 0; i < N; ++i)
+	{
+		unsigned int j = bitrev(i, bits);
+		if (j > i)
+		{
+			const complex Temp(Data[j]);
+			Data[j] = Data[i];
+			Data[i] = Temp;
+		}
+	}
 }
 
 //   FFT implementation using precomputed twiddle factors
@@ -297,10 +307,48 @@ void Fast4::Perform(complex *const Data, const unsigned int N, const bool Invers
 {
 	if (_initialized && N <= _max_n)
 	{
-		// Use the precomputed twiddle table via the shared templated core (#51).
-		// For float, Cplx::scaled() is the identity (the IFFT applies a single
-		// 1/N at the end via Scale()), so this is the original behaviour.
-		fast4_perform<complex>(Data, N, _twiddle, _max_n, Inverse);
+		// Own loop, not fast4_perform<complex> of the shared core (#51): this is the
+		// loop tested on the AcquaTag boards. Measured on board 350 (AcquaTag #321,
+		// AT+XCORRBENCH, 2 x A/B): this loop 1640 us (complex IFFT 2048), the core
+		// loop 1656 and 1676 us in two builds that differ only in init(). Changes of
+		// about 1 % between builds follow where the code lands in flash, not the loop.
+		// Use precomputed twiddle factors.
+		// One table for all stages, read with the stride (_max_n/2)/Step (see init()).
+		// The twiddle values only depend on Step and Group index, not on N,
+		// so the same table works for all FFT sizes <= _max_n.
+		// For IFFT: conjugate the twiddle factor (negate imaginary part).
+
+		//   Iteration through dyads, quadruples, octads and so on...
+		for (unsigned int Step = 1; Step < N; Step <<= 1)
+		{
+			//   Jump to the next entry of the same transform factor
+			const unsigned int Jump = Step << 1;
+			const unsigned int tw_stride = (_max_n / 2) / Step;
+
+			//   Iteration through groups of different transform factor
+			for (unsigned int Group = 0; Group < Step; ++Group)
+			{
+				complex Factor = _twiddle[Group * tw_stride];
+				if (Inverse)
+				{
+					// conjugate: negate imaginary part
+					Factor = Factor.conjugate();
+				}
+
+				//   Iteration within group
+				for (unsigned int Pair = Group; Pair < N; Pair += Jump)
+				{
+					//   Match position
+					const unsigned int Match = Pair + Step;
+					//   Second term of two-point transform
+					const complex Product(Factor * Data[Match]);
+					//   Transform for fi + pi
+					Data[Match] = Data[Pair] - Product;
+					//   Transform for fi
+					Data[Pair] += Product;
+				}
+			}
+		}
 	}
 	else
 	{
